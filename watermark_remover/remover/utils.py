@@ -1,68 +1,72 @@
-"""Watermark detection and removal using fine-tuned YOLO + OpenCV inpainting."""
-import logging
-import os
-import threading
-from pathlib import Path
+"""Pipeline shared by automatic, manual and combined uploads."""
 
 import cv2
 import numpy as np
 from django.conf import settings
-from ultralytics import YOLO
+from PIL import Image
 
-logger = logging.getLogger(__name__)
+from .detection import ModelUnavailable, detect
+from .inpainting import build_mask, reconstruct
 
-_model = None
-_model_lock = threading.Lock()
-
-
-def get_model():
-    global _model
-    if _model is not None:
-        return _model
-    with _model_lock:
-        if _model is not None:
-            return _model
-        model_path = Path(settings.YOLO_MODEL_LOCAL_DIR) / settings.YOLO_MODEL_FILENAME
-        if not model_path.exists():
-            raise FileNotFoundError(f"Model not found at {model_path}. Place best.pt in models/ folder.")
-        _model = YOLO(str(model_path))
-        logger.info("Fine-tuned YOLO model loaded from %s", model_path)
-        return _model
+NO_DETECTION = "No watermark was automatically detected. You can manually select the watermark region to continue."
 
 
-def process_image(image_path: str) -> dict:
-    img = cv2.imread(image_path)
-    if img is None:
-        raise ValueError("Could not read image. File may be corrupted.")
+def process_image(image, mode, regions, detect_only):
+    rgb = np.ascontiguousarray(image.convert("RGB"))
+    states = ["image_uploaded"]
+    detections = []
+    warnings = []
+    if mode != "manual":
+        states.append("detecting_watermark")
+        try:
+            detections = detect(rgb)
+        except ModelUnavailable:
+            states.append("model_unavailable")
+            if not regions:
+                raise
+            warnings.append("Detector unavailable. Only manual regions were processed.")
+        else:
+            states.append(
+                "watermark_detected" if detections else "no_watermark_detected"
+            )
 
-    model = get_model()
-    results = model(image_path, conf=0.15)
-
-    mask = np.zeros(img.shape[:2], dtype=np.uint8)
-    boxes = results[0].boxes.xyxy if results[0].boxes is not None else []
-
-    for box in boxes:
-        x1, y1, x2, y2 = map(int, box)
-        pad = 15
-        cv2.rectangle(
-            mask,
-            (max(0, x1 - pad), max(0, y1 - pad)),
-            (min(img.shape[1], x2 + pad), min(img.shape[0], y2 + pad)),
-            255, -1,
-        )
-
-    if len(boxes) > 0:
-        cleaned = cv2.inpaint(img, mask, inpaintRadius=5, flags=cv2.INPAINT_TELEA)
-    else:
-        cleaned = img.copy()
-
-    basename = os.path.splitext(os.path.basename(image_path))[0]
-    cleaned_filename = f"{basename}_cleaned.jpg"
-    cleaned_path = os.path.join(settings.OUTPUT_DIR, cleaned_filename)
-    cv2.imwrite(cleaned_path, cleaned)
-
-    return {
-        "original": os.path.relpath(image_path, settings.MEDIA_ROOT).replace("\\", "/"),
-        "cleaned": os.path.relpath(cleaned_path, settings.MEDIA_ROOT).replace("\\", "/"),
-        "watermarks_found": len(boxes),
+    info = {
+        "width": image.width,
+        "height": image.height,
+        "states": states,
+        "detections": detections,
+        "watermarks_found": len(detections),
+        "regions": regions,
+        "warnings": warnings,
+        "mode": mode,
     }
+    if not detections and not regions:
+        states.append("manual_selection_required")
+        return None, dict(info, error=NO_DETECTION, status=states[-1])
+    if detect_only:
+        return None, dict(info, status=states[-1])
+    mask = build_mask(rgb.shape[:2], detections, regions, settings.MASK_DILATION)
+    count = cv2.countNonZero(mask)
+    if not count or count >= mask.size or count > 4_000_000:
+        states.append("manual_selection_required")
+        return None, dict(
+            info,
+            error="Select smaller regions with surrounding image context.",
+            status=states[-1],
+        )
+    states.append("reconstructing_image")
+    output, engine, warning = reconstruct(rgb, mask)
+    if warning:
+        warnings.append(warning)
+    if np.array_equal(output, rgb):
+        states.append("processing_failed")
+        return None, dict(
+            info,
+            error="Reconstruction produced no change. Check the selected regions.",
+            status=states[-1],
+        )
+    cleaned = Image.fromarray(output)
+    if image.mode == "RGBA":
+        cleaned.putalpha(image.getchannel("A"))
+    states.append("reconstruction_completed")
+    return cleaned, dict(info, engine=engine, masked_pixels=count, status=states[-1])
